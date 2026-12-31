@@ -1,37 +1,156 @@
-const http=require('http');
-const WebSocket=require('ws');
-const server=http.createServer((req,res)=>{res.end('GD Server OK')});
-const wss=new WebSocket.Server({server});
-let players=new Map(),rooms=new Map(),id=0;
-function roomList(){return [...rooms.entries()].map(([name,r])=>({name,count:r.players.size,hasPass:!!r.pass,host:r.host}))}
-function sendRoom(room,obj){let r=rooms.get(room);if(!r)return;
-wss.clients.forEach(ws=>{if(r.players.has(ws.id)&&ws.readyState==1)ws.send(JSON.stringify(obj))})}
-wss.on('connection',ws=>{
-ws.id=++id;players.set(ws.id,{name:'Player'+ws.id,d:0,level:-1,room:null});
-ws.send(JSON.stringify({type:'rooms',rooms:roomList()}));
-ws.on('message',m=>{try{let data=JSON.parse(m),me=players.get(ws.id);
-if(data.type=='create'){
-if(rooms.has(data.room)){ws.send(JSON.stringify({type:'error',msg:'Комната уже есть'}));return}
-rooms.set(data.room,{pass:data.pass||'',players:new Set([ws.id]),host:ws.id});
-me.room=data.room;me.name=data.name;
-ws.send(JSON.stringify({type:'joined',room:data.room,host:true}));
-sendRoom(data.room,{type:'chat',name:'🤖',msg:data.name+' создал комнату'})}
-if(data.type=='join'){let r=rooms.get(data.room);
-if(!r){ws.send(JSON.stringify({type:'error',msg:'Комнаты нет'}));return}
-if(r.pass&&r.pass!=data.pass){ws.send(JSON.stringify({type:'error',msg:'Неверный пароль комнаты'}));return}
-r.players.add(ws.id);me.room=data.room;me.name=data.name;
-ws.send(JSON.stringify({type:'joined',room:data.room,host:r.host==ws.id}));
-sendRoom(data.room,{type:'chat',name:'🤖',msg:data.name+' зашёл в комнату'})}
-if(data.type=='progress'){me.name=data.name;me.d=data.d;me.level=data.level}
-if(data.type=='chat'&&me.room)sendRoom(me.room,{type:'chat',name:me.name,msg:String(data.msg).slice(0,100)});
-if(data.type=='race'&&me.room)sendRoom(me.room,{type:'race',level:data.level,by:me.name});
-if(data.type=='finish'&&me.room)sendRoom(me.room,{type:'chat',name:'🏆',msg:me.name+' прошёл уровень! '+data.p+'%'});
-}catch(e){}});
-ws.on('close',()=>{let me=players.get(ws.id);
-if(me&&me.room&&rooms.has(me.room)){let r=rooms.get(me.room);r.players.delete(ws.id);
-if(r.players.size==0)rooms.delete(me.room);
-else if(r.host==ws.id)r.host=[...r.players][0]}
-players.delete(ws.id)})});
-setInterval(()=>{let list=[...players.entries()].map(([i,p])=>({id:i,...p}));
-wss.clients.forEach(ws=>{if(ws.readyState==1)ws.send(JSON.stringify({type:'state',you:ws.id,players:list,rooms:roomList()}))})},100);
-server.listen(process.env.PORT||8080,()=>console.log('🌐 GD Server запущен'));
+const http = require('http');
+const WebSocket = require('ws');
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, {'Content-Type': 'text/plain'});
+  res.end('GD server online');
+});
+
+const wss = new WebSocket.Server({server});
+
+let nextId = 1;
+const clients = new Map(); // id -> {ws,name,room,level,d}
+const rooms = new Map();   // name -> {pass,host,members:Set}
+const topStats = new Map(); // name -> {name,orbs,diamonds,stars,moons}
+
+function send(ws, data) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
+}
+function roomList() {
+  return [...rooms.entries()].map(([name, r]) => ({
+    name,
+    hasPass: !!r.pass,
+    count: r.members.size
+  }));
+}
+function broadcastState() {
+  const players = [...clients.entries()].map(([id, p]) => ({
+    id, name: p.name, room: p.room, level: p.level, d: p.d
+  }));
+  const list = roomList();
+  for (const [id, p] of clients) {
+    send(p.ws, {type: 'state', you: id, players, rooms: list});
+  }
+}
+function leaveRoom(id) {
+  const p = clients.get(id);
+  if (!p || !p.room) return;
+  const room = rooms.get(p.room);
+  if (room) {
+    room.members.delete(id);
+    if (room.members.size === 0) rooms.delete(p.room);
+    else if (room.host === id) room.host = [...room.members][0];
+  }
+  p.room = null;
+}
+function joinRoom(id, roomName, pass, name, create) {
+  const p = clients.get(id);
+  if (name) p.name = String(name).slice(0, 24);
+  roomName = String(roomName || '').trim().slice(0, 32);
+  if (!roomName) return send(p.ws, {type: 'error', msg: 'Нет названия комнаты'});
+
+  if (create) {
+    if (rooms.has(roomName)) return send(p.ws, {type: 'error', msg: 'Комната уже есть'});
+    rooms.set(roomName, {pass: pass || '', host: id, members: new Set()});
+  }
+  const room = rooms.get(roomName);
+  if (!room) return send(p.ws, {type: 'error', msg: 'Комнаты нет'});
+  if (room.pass && room.pass !== (pass || '')) {
+    return send(p.ws, {type: 'error', msg: 'Неверный пароль комнаты'});
+  }
+  leaveRoom(id);
+  room.members.add(id);
+  p.room = roomName;
+  send(p.ws, {type: 'joined', room: roomName, host: room.host === id});
+  broadcastState();
+}
+
+wss.on('connection', ws => {
+  const id = nextId++;
+  clients.set(id, {ws, name: 'Гость', room: null, level: -1, d: 0});
+  broadcastState();
+
+  ws.on('message', raw => {
+    let data;
+    try { data = JSON.parse(raw); } catch { return; }
+    const p = clients.get(id);
+    if (!p) return;
+
+    if (data.type === 'create') return joinRoom(id, data.room, data.pass, data.name, true);
+    if (data.type === 'join') return joinRoom(id, data.room, data.pass, data.name, false);
+
+    if (data.type === 'chat') {
+      if (!p.room) return;
+      const room = rooms.get(p.room);
+      if (!room) return;
+      for (const memberId of room.members) {
+        const member = clients.get(memberId);
+        if (member) send(member.ws, {
+          type: 'chat',
+          name: p.name,
+          msg: String(data.msg || '').slice(0, 200)
+        });
+      }
+      return;
+    }
+
+    if (data.type === 'race') {
+      if (!p.room) return;
+      const room = rooms.get(p.room);
+      if (!room || room.host !== id) return;
+      for (const memberId of room.members) {
+        const member = clients.get(memberId);
+        if (member) send(member.ws, {type: 'race', level: data.level, by: p.name});
+      }
+      return;
+    }
+
+    if (data.type === 'progress') {
+      if (data.name) p.name = String(data.name).slice(0, 24);
+      p.level = Number(data.level);
+      p.d = Number(data.d) || 0;
+      broadcastState();
+      return;
+    }
+
+    if (data.type === 'finish') {
+      p.d = 0;
+      broadcastState();
+      return;
+    }
+
+    // ===== НАСТОЯЩИЙ ТОП =====
+    if (data.type === 'stats') {
+      const name = String(data.name || p.name || 'Гость').slice(0, 24);
+      p.name = name;
+      const old = topStats.get(name) || {name, orbs: 0, diamonds: 0, stars: 0, moons: 0};
+      topStats.set(name, {
+        name,
+        orbs: Math.max(old.orbs, Number(data.orbs) || 0),
+        diamonds: Math.max(old.diamonds, Number(data.diamonds) || 0),
+        stars: Math.max(old.stars, Number(data.stars) || 0),
+        moons: Math.max(old.moons, Number(data.moons) || 0)
+      });
+      return;
+    }
+
+    if (data.type === 'getTop') {
+      const sort = ['orbs', 'diamonds', 'stars', 'moons'].includes(data.sort)
+        ? data.sort : 'orbs';
+      const rows = [...topStats.values()]
+        .sort((a, b) => b[sort] - a[sort])
+        .slice(0, 100);
+      send(ws, {type: 'top', rows});
+      return;
+    }
+  });
+
+  ws.on('close', () => {
+    leaveRoom(id);
+    clients.delete(id);
+    broadcastState();
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log('GD server on port ' + PORT));
